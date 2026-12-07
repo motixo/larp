@@ -22,6 +22,7 @@ if not defined LARP_SHADER_REPLACE if exist "%LARP_BIN_DIR%shader-replace\" set 
 if not defined LARP_DLSS_PATH if exist "%LARP_BIN_DIR%dlss\nvngx_dlss.dll" set "LARP_DLSS_PATH=%LARP_BIN_DIR%dlss"
 if not defined LARP_UPSCALER if defined LARP_DLSS_PATH set "LARP_UPSCALER=dlss"
 if not defined LARP_UPSCALER set "LARP_UPSCALER=off"
+if not defined LARP_UPSCALER_SCALE if /I "%LARP_UPSCALER%"=="dlss" set "LARP_UPSCALER_SCALE=0.58"
 if not defined LARP_UPSCALER_SCALE set "LARP_UPSCALER_SCALE=0.667"
 if not defined LARP_DLSS_PRESET set "LARP_DLSS_PRESET=K"
 if not defined LARP_RESOLUTION set "LARP_RESOLUTION=1920x1080"

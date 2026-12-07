@@ -184,6 +184,9 @@ for kv in sys.argv[2:]:
         k, v = kv.split("=", 1)
         env[k] = v
 
+if env["LARP_UPSCALER"].lower() == "dlss":
+    env.setdefault("LARP_UPSCALER_SCALE", "0.58")
+
 avail = available_mb()
 cap = max(2048, avail - 4096)
 unit = f"larp-bench-{os.getpid()}.scope"

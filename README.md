@@ -54,6 +54,9 @@ an explicit value in MiB. The executable also accepts `--card-budget` and
 `--console` directly. Frame generation is off in the Windows launcher.
 For DLSS upscaling on a compatible NVIDIA system, put your own
 `dlss\nvngx_dlss.dll` next to `larp.exe` or set `LARP_DLSS_PATH` to the model folder.
+The launchers in this repository default to **DLSS Balanced** when DLSS is
+selected, using a render scale of 0.58. Set `LARP_UPSCALER_SCALE` explicitly
+to override it, for example `0.667` for Quality.
 
 ## Linux / Wine and Proton
 
