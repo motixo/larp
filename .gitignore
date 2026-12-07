@@ -1,3 +1,8 @@
 /target
 **/*.rs.bk
 
+/tools/dlss/
+/tools/dlssg-sm86/
+/tools/fsr/
+/tools/dxc-linux/
+**/__pycache__/
