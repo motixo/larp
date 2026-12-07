@@ -58,6 +58,16 @@ const SHADERS_FILE: &str = "created-shaders.bin";
 const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
+/// The keys of graphics/mesh pipelines actually drawn in earlier runs, a line each,
+/// so startup workers preload only those ~3,500–4,500 pipelines from their blobs
+/// in parallel instead of loading all ~90,000 (11.7 GB) or stalling on first draw.
+const DRAWN_FILE: &str = "drawn-pipelines.txt";
+const DRAWN_CAP: usize = 12_000;
+/// The keys of compute pipelines actually dispatched in earlier runs, a line each,
+/// so `LARP_PIPELINE_HOLD=drawn` preloads only the ~300–700 compute PSOs the
+/// session actually runs instead of all ~2,711 (~1 GB in `no pool` VRAM).
+const COMPUTE_FILE: &str = "dispatched-compute.txt";
+const COMPUTE_CAP: usize = 6_000;
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -152,6 +162,10 @@ struct Noted {
     fresh_shaders: Vec<(String, Vec<u8>)>,
     quads: HashSet<String>,
     fresh_quads: Vec<String>,
+    drawn: HashSet<String>,
+    fresh_drawn: Vec<String>,
+    dispatched_compute: HashSet<String>,
+    fresh_compute: Vec<String>,
 }
 
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
@@ -188,13 +202,41 @@ pub(crate) fn note_quad(key: &str) {
     }
 }
 
+/// A draw actually used the non-compute pipeline with `key`: saved for parallel
+/// preloading at the next start (`DRAWN_FILE`), capped at `DRAWN_CAP`.
+pub(crate) fn note_drawn(key: &str) {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(Noted::default);
+    if noted.drawn.len() < DRAWN_CAP && noted.drawn.insert(key.to_owned()) {
+        noted.fresh_drawn.push(key.to_owned());
+    }
+}
+
+/// A dispatch actually used the compute pipeline with `key`: saved for
+/// selective parallel preloading at the next start (`COMPUTE_FILE`).
+pub(crate) fn note_compute(key: &str) {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(Noted::default);
+    if noted.dispatched_compute.len() < COMPUTE_CAP && noted.dispatched_compute.insert(key.to_owned()) {
+        noted.fresh_compute.push(key.to_owned());
+    }
+}
+
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
-    NOTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|n| !n.fresh.is_empty() || !n.fresh_shaders.is_empty() || !n.fresh_quads.is_empty())
+    NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|n| {
+        !n.fresh.is_empty()
+            || !n.fresh_shaders.is_empty()
+            || !n.fresh_quads.is_empty()
+            || !n.fresh_drawn.is_empty()
+            || !n.fresh_compute.is_empty()
+    })
 }
 
 /// The files as the saves of this run know them: the keys of the list's
@@ -206,6 +248,8 @@ struct Disk {
     shaders: HashSet<String>,
     shaders_whole: u64,
     quads: HashSet<String>,
+    drawn: HashSet<String>,
+    dispatched_compute: HashSet<String>,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
@@ -238,16 +282,23 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let dir = super::blobs::dir()?;
     // Held over the writes: one save at a time.
     let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
-    let (fresh, fresh_shaders, fresh_quads) = {
+    let (fresh, fresh_shaders, fresh_quads, fresh_drawn, fresh_compute) = {
         let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
         (
             std::mem::take(&mut noted.fresh),
             std::mem::take(&mut noted.fresh_shaders),
             std::mem::take(&mut noted.fresh_quads),
+            std::mem::take(&mut noted.fresh_drawn),
+            std::mem::take(&mut noted.fresh_compute),
         )
     };
-    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() {
+    if fresh.is_empty()
+        && fresh_shaders.is_empty()
+        && fresh_quads.is_empty()
+        && fresh_drawn.is_empty()
+        && fresh_compute.is_empty()
+    {
         return None;
     }
     let disk = disk.get_or_insert_with(|| {
@@ -259,16 +310,32 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             shaders: stored.into_keys().collect(),
             shaders_whole,
             quads: quads(),
+            drawn: drawn(),
+            dispatched_compute: dispatched_compute(),
         }
     });
     let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|(hash, _)| !disk.shaders.contains(hash)).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
-    let put_back = |new_shaders, new, new_quads: Vec<String>| {
+    let drawn_room = DRAWN_CAP.saturating_sub(disk.drawn.len());
+    let new_drawn: Vec<_> = fresh_drawn
+        .into_iter()
+        .filter(|key| !disk.drawn.contains(key))
+        .take(drawn_room)
+        .collect();
+    let compute_room = COMPUTE_CAP.saturating_sub(disk.dispatched_compute.len());
+    let new_compute: Vec<_> = fresh_compute
+        .into_iter()
+        .filter(|key| !disk.dispatched_compute.contains(key))
+        .take(compute_room)
+        .collect();
+    let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>, new_compute: Vec<String>| {
         if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
             noted.fresh.extend::<Vec<_>>(new);
             noted.fresh_quads.extend(new_quads);
+            noted.fresh_drawn.extend(new_drawn);
+            noted.fresh_compute.extend(new_compute);
         }
     };
     if !new_shaders.is_empty() {
@@ -278,7 +345,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
                 disk.shaders.extend(new_shaders.into_iter().map(|(hash, _)| hash));
             }
             Err(e) => {
-                put_back(new_shaders, new, new_quads);
+                put_back(new_shaders, new, new_quads, new_drawn, new_compute);
                 return Some(Err(e));
             }
         }
@@ -287,7 +354,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         match append(&dir.join(FILE), disk.whole, TAG, &new) {
             Ok(whole) => disk.whole = whole,
             Err(e) => {
-                put_back(Vec::new(), new, new_quads);
+                put_back(Vec::new(), new, new_quads, new_drawn, new_compute);
                 return Some(Err(e));
             }
         }
@@ -301,7 +368,31 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         match written {
             Ok(()) => disk.quads.extend(new_quads),
             Err(e) => {
-                put_back(Vec::new(), Vec::new(), new_quads);
+                put_back(Vec::new(), Vec::new(), new_quads, new_drawn, new_compute);
+                return Some(Err(e));
+            }
+        }
+    }
+    if !new_drawn.is_empty() {
+        let written = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(DRAWN_FILE)).and_then(|mut file| {
+            file.write_all(new_drawn.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
+        });
+        match written {
+            Ok(()) => disk.drawn.extend(new_drawn),
+            Err(e) => {
+                put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn, new_compute);
+                return Some(Err(e));
+            }
+        }
+    }
+    if !new_compute.is_empty() {
+        let written = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(COMPUTE_FILE)).and_then(|mut file| {
+            file.write_all(new_compute.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
+        });
+        match written {
+            Ok(()) => disk.dispatched_compute.extend(new_compute),
+            Err(e) => {
+                put_back(Vec::new(), Vec::new(), Vec::new(), Vec::new(), new_compute);
                 return Some(Err(e));
             }
         }
@@ -338,6 +429,20 @@ pub(crate) fn quads() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
     let listed = std::fs::read_to_string(dir.join(QUADS_FILE)).unwrap_or_default();
     listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
+}
+
+/// The keys of graphics/mesh pipelines actually drawn in earlier runs.
+pub(crate) fn drawn() -> HashSet<String> {
+    let Some(dir) = super::blobs::dir() else { return HashSet::new() };
+    let listed = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap_or_default();
+    listed.lines().filter(|l| !l.is_empty()).take(DRAWN_CAP).map(str::to_owned).collect()
+}
+
+/// The keys of compute pipelines actually dispatched in earlier runs.
+pub(crate) fn dispatched_compute() -> HashSet<String> {
+    let Some(dir) = super::blobs::dir() else { return HashSet::new() };
+    let listed = std::fs::read_to_string(dir.join(COMPUTE_FILE)).unwrap_or_default();
+    listed.lines().filter(|l| !l.is_empty()).take(COMPUTE_CAP).map(str::to_owned).collect()
 }
 
 /// One creation read back from the file.

@@ -105,7 +105,7 @@ enum Command {
         #[arg(long)]
         execute: bool,
         /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
+        #[arg(long, value_enum, default_value_t = if cfg!(feature = "vram-8gb") { Console::SeriesS } else { Console::SeriesX })]
         console: Console,
         /// The title's budget for streamed memory (texture levels and
         /// geometry) in MB, in place of the one it sets for the console it
@@ -115,8 +115,8 @@ enum Command {
         stream_budget: Option<u64>,
         /// The budget of the card's memory the layer goes by, in MB, in
         /// place of the system's where it is lower: for a card other
-        /// programs share, or to run as a smaller card.
-        #[arg(long, value_name = "MB")]
+        /// programs share, or to run as a smaller card. Use 0 for automatic.
+        #[arg(long, value_name = "MiB", default_value = if cfg!(feature = "vram-8gb") { Some("8192") } else { None })]
         card_budget: Option<u64>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).

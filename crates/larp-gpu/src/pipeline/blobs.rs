@@ -325,10 +325,130 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Whether the entry named `name` is queued for the writer or on disk at
-/// its full header's length (a damaged one is found when it is read).
+/// Bounded in-RAM LRU cache for validated pipeline blobs (`LARP_BLOB_RAM_MB`,
+/// default 512 MB; 0 disables). Holds `Arc<[u8]>` in system RAM (zero VRAM) so
+/// reloading graphics PSOs after LRU eviction skips Wine file I/O and blake3 hashing.
+fn ram_cache_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mb = std::env::var("LARP_BLOB_RAM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(512);
+        if mb > 0 {
+            tracing::info!(mb, "pipeline blobs: in-RAM blob cache enabled (zero VRAM)");
+        }
+        mb.saturating_mul(1 << 20)
+    })
+}
+
+struct RamCache {
+    map: HashMap<String, (Arc<[u8]>, u64)>,
+    bytes: usize,
+    tick: u64,
+}
+
+impl RamCache {
+    fn new() -> Self {
+        Self { map: HashMap::new(), bytes: 0, tick: 0 }
+    }
+
+    fn get(&mut self, name: &str) -> Option<Arc<[u8]>> {
+        let entry = self.map.get_mut(name)?;
+        self.tick += 1;
+        entry.1 = self.tick;
+        Some(Arc::clone(&entry.0))
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.map.contains_key(name)
+    }
+
+    fn remove(&mut self, name: &str) {
+        if let Some((blob, _)) = self.map.remove(name) {
+            self.bytes = self.bytes.saturating_sub(blob.len());
+        }
+    }
+
+    fn put(&mut self, name: &str, blob: Arc<[u8]>, cap: usize) {
+        if cap == 0 || blob.len() > cap {
+            return;
+        }
+        self.tick += 1;
+        let now_tick = self.tick;
+        if let Some((old, t)) = self.map.get_mut(name) {
+            self.bytes = self.bytes.saturating_sub(old.len()).saturating_add(blob.len());
+            *old = blob;
+            *t = now_tick;
+        } else {
+            self.bytes = self.bytes.saturating_add(blob.len());
+            self.map.insert(name.to_owned(), (blob, now_tick));
+        }
+        while self.bytes > cap {
+            let Some(oldest_key) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.remove(&oldest_key);
+        }
+    }
+}
+
+static RAM_CACHE: Mutex<Option<RamCache>> = Mutex::new(None);
+static RAM_HITS: AtomicU64 = AtomicU64::new(0);
+
+fn ram_get(name: &str) -> Option<Arc<[u8]>> {
+    if ram_cache_cap() == 0 {
+        return None;
+    }
+    let mut guard = RAM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let hit = guard.as_mut().and_then(|c| c.get(name));
+    if hit.is_some() {
+        RAM_HITS.fetch_add(1, Relaxed);
+    }
+    hit
+}
+
+fn ram_contains(name: &str) -> bool {
+    if ram_cache_cap() == 0 {
+        return false;
+    }
+    RAM_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|c| c.contains(name))
+}
+
+fn ram_put(name: &str, blob: Arc<[u8]>) {
+    let cap = ram_cache_cap();
+    if cap == 0 || blob.len() > cap {
+        return;
+    }
+    let mut guard = RAM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(RamCache::new).put(name, blob, cap);
+}
+
+fn ram_remove(name: &str) {
+    if ram_cache_cap() == 0 {
+        return;
+    }
+    if let Some(c) = RAM_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        c.remove(name);
+    }
+}
+
+/// Whether the entry named `name` is queued for the writer, in RAM cache, or on
+/// disk at its full header's length (a damaged one is found when it is read).
 fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
+        return true;
+    }
+    if ram_contains(name) {
         return true;
     }
     entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
@@ -344,10 +464,13 @@ enum Found {
     Damaged,
 }
 
-/// The entry named `name`: still in the writer's queue, or on disk.
+/// The entry named `name`: still in the writer's queue, in the RAM cache, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
         return Found::Blob(blob.clone());
+    }
+    if let Some(blob) = ram_get(name) {
+        return Found::Blob(blob);
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -477,6 +600,10 @@ pub(crate) fn pipeline(
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
+                    // Keep graphics/mesh blobs in RAM so LRU reloads avoid Wine disk I/O + blake3.
+                    if kind != 0 {
+                        ram_put(name, blob);
+                    }
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -487,6 +614,7 @@ pub(crate) fn pipeline(
                     return Ok(pso);
                 }
                 Err(e) => {
+                    ram_remove(name);
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
                         let first = refused.is_empty();
@@ -542,7 +670,12 @@ pub(crate) fn pipeline(
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => queue(name, blob, replace),
+        Ok(blob) if !blob.is_empty() => {
+            if kind != 0 {
+                ram_put(name, blob.clone());
+            }
+            queue(name, blob, replace);
+        }
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }

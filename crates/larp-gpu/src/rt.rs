@@ -2576,6 +2576,15 @@ fn host_inputs(
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     instances: u64,
 ) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    // NVIDIA DXR optimization: per-frame TLAS and dynamic ALLOW_UPDATE BLASes
+    // build significantly faster with PREFER_FAST_BUILD (0x08) instead of
+    // PREFER_FAST_TRACE (0x04), while static world BLASes retain FAST_TRACE.
+    // Applied identically in prebuild() and record_jobs() so result/scratch sizes match.
+    let flags = if crate::perf_flags::opt_rt_fast_build() && (top || (flags & 0x01) != 0) {
+        (flags & !0x04) | 0x08
+    } else {
+        flags
+    };
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: if top {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -2953,6 +2962,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array.
     let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
+    let mut tlas_arrays_written: Vec<u64> = Vec::new();
+    let rt_opt = crate::perf_flags::opt_rt_fast_build();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -2984,6 +2995,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, table, offsets);
         let array_gpu = ready.copies.gpu + array.at;
+        let need_tlas_barrier = !rt_opt || tlas_arrays_written.is_empty() || tlas_arrays_written.contains(&array_gpu);
+        tlas_arrays_written.push(array_gpu);
         // SAFETY: an open list, live buffers.
         unsafe {
             let constants = [job.count, (table.len() / 2) as u32, bias, 0];
@@ -2998,8 +3011,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list.ResourceBarrier(&[uav_barrier()]);
+            // read it (one barrier before the batch, or again only if the same array aliases).
+            if need_tlas_barrier {
+                l.list.ResourceBarrier(&[uav_barrier()]);
+            }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
@@ -3284,13 +3299,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // One barrier for the builds and the copies of the positions: both read what shaders
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
+    // have been read by a dispatch before it. When `!written.is_empty()`, the barrier block
+    // right above already issued a global `uav_barrier()` with zero GPU work since.
+    let mut before = Vec::with_capacity(2);
+    if !rt_opt || written.is_empty() {
+        before.push(uav_barrier());
+    }
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
-    // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
+    if !before.is_empty() {
+        // SAFETY: an open list; the post-build buffer is new, in the common state.
+        unsafe { l4.ResourceBarrier(&before) };
+    }
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3357,16 +3378,28 @@ fn give_sizes(
     jobs: &[Job],
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
+    let rt_opt = crate::perf_flags::opt_rt_fast_build();
     if let Some(post) = post {
         // SAFETY: an open list; the buffer was written by this list's builds.
+        // Note: `record_jobs` just emitted a global `uav_barrier()` right after
+        // the builds, so a second `uav_barrier()` here is redundant.
         unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
+            if rt_opt {
+                l.list.ResourceBarrier(&[transition(
+                    &post.resource,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            } else {
+                l.list.ResourceBarrier(&[
+                    transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    uav_barrier(),
+                ]);
+            }
         }
         l.keep(&post.resource);
     }
+    let mut copied = false;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3406,11 +3439,16 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            copied = true;
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    // Only emit a trailing UAV barrier if `CopyBufferRegion` actually wrote to a buffer;
+    // otherwise the post-build UAV barrier emitted in `record_jobs` is still the latest barrier.
+    if !rt_opt || copied {
+        // SAFETY: an open list.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    }
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
@@ -3886,11 +3924,8 @@ uint index_of(uint k) {
     }
     return ib.Load(ibias + 4u * k);
 }
-float3 placed(float3 p) {
+float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
     if (transform == 0u) return p;
-    float4 r0 = asfloat(tf.Load4(tbias));
-    float4 r1 = asfloat(tf.Load4(tbias + 16u));
-    float4 r2 = asfloat(tf.Load4(tbias + 32u));
     return float3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
 }
 [numthreads(64, 1, 1)]
@@ -3900,11 +3935,19 @@ void main(uint3 id : SV_DispatchThreadID) {
         outb.Store(4u + 4u * geometry, first);
         if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
     }
+    float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
+    float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
+    float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
+    if (transform != 0u && id.x < triangles) {
+        r0 = asfloat(tf.Load4(tbias));
+        r1 = asfloat(tf.Load4(tbias + 16u));
+        r2 = asfloat(tf.Load4(tbias + 32u));
+    }
     uint area = 4u * (geometries + 2u);
     for (uint t = id.x; t < triangles; t += threads) {
-        float3 p0 = placed(vertex(index_of(3u * t)));
-        float3 p1 = placed(vertex(index_of(3u * t + 1u)));
-        float3 p2 = placed(vertex(index_of(3u * t + 2u)));
+        float3 p0 = placed(vertex(index_of(3u * t)), r0, r1, r2);
+        float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
+        float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
         uint at = area + 36u * (first + t);
         outb.Store3(at, asuint(p0));
         outb.Store3(at + 12u, asuint(p1));
@@ -4941,5 +4984,41 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+
+    #[test]
+    fn triangles_shader_hoists_transform_loads_and_compiles() {
+        use super::{D3DCompile, ID3DBlob, PCSTR, TRIANGLES, s};
+
+        let loop_pos = TRIANGLES.find("for (uint t = id.x;").expect("triangle loop present");
+        let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
+        assert!(before_loop.contains("if (transform != 0u && id.x < triangles)"));
+        assert_eq!(before_loop.matches("tf.Load4(").count(), 3);
+        assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
+
+        // Compile the built-in cs_5_1 shader via D3DCompile to verify syntax and
+        // register bindings without needing a GPU device.
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: static source string and entry/target literals live for the call.
+        let res = unsafe {
+            D3DCompile(
+                TRIANGLES.as_ptr().cast(),
+                TRIANGLES.len(),
+                PCSTR::null(),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        assert!(res.is_ok(), "TRIANGLES shader failed to compile: {res:?}");
+        let blob = code.expect("compiled DXBC blob");
+        // SAFETY: valid COM blob returned by D3DCompile.
+        assert!(unsafe { blob.GetBufferSize() } > 0);
     }
 }

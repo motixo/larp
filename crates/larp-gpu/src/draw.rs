@@ -85,11 +85,32 @@ thread_local! {
 }
 
 /// The pixel shaders of the title's decoration bake (the title:
-/// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
-/// frame listings print it. They draw into a 256x256 corner of 2048x2048
-/// targets and name no texture in a table.
-pub(crate) const BAKE_PIXEL_SHADERS: [&str; 4] =
-    ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
+/// `PS_BakeDecorations_*`, `PS_DecorationBlend_*`), by the first 16 hex digits
+/// of their hash as the frame listings print it. They draw into 2048x2048
+/// targets and pick source textures directly from the descriptor heap.
+pub(crate) const BAKE_PIXEL_SHADERS: [&str; 13] = [
+    // PS_BakeDecorations_*
+    "c0a7fe77b1862e10",
+    "0d1575a396dfe513",
+    "b7cfd8dda91ebb6b",
+    "280967ad158cee0b",
+    // PS_DecorationBlend_* (one-time character decoration passes, #335)
+    "fa455c8a3c32577b",
+    "d126bcae5d5d8d26",
+    "fcee612943c008e0",
+    // One-time env BRDF / area light / hair phase LUT integration (#335)
+    "a467d848ace5810d",
+    "8992ac65c3b6b5eb",
+    "f9b6e2728e0628b0",
+    "1b86ffadd1d70850",
+    "8919e24c5ce2816a",
+    "2a0d503ba0532798",
+];
+
+/// Geometry stages shared by every ped texture compositor / decoration bake
+/// permutation (`vertex 089d6271be6650ef` fullscreen-triangle ped baker and
+/// `mesh d4111a6e6ea49d91` decoration projection mesh).
+pub(crate) const BAKE_GEOMETRY_SHADERS: [&str; 2] = ["089d6271be6650ef", "d4111a6e6ea49d91"];
 
 // A buffer range a shader names through an unordered access view is given
 // to shaders as written (snapshot before the submission, compare and write
@@ -302,6 +323,28 @@ impl crate::host::Reuse for Views {
     }
 }
 
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12; two real shader-visible heaps, no title"]
+fn every_rebound_stride_table_lives_until_the_list_is_released() {
+    let list = crate::host::host().unwrap().new_list().unwrap();
+    let heaps = [crate::descriptor::test_view_heap(), crate::descriptor::test_view_heap()];
+    let mut state = Box::<State>::default();
+    for heap in &heaps {
+        state.set_heaps(&[std::ptr::from_ref(heap.as_ref()).cast()]);
+        let host = heap.host().unwrap();
+        assert_eq!(state.heap_buffers(&list), host.strides_gpu());
+    }
+    for heap in &heaps {
+        assert!(list.kept_for_test(heap.host().unwrap().strides_buffer().unwrap()));
+    }
+    list.close();
+    list.release();
+    for heap in &heaps {
+        assert!(!list.kept_for_test(heap.host().unwrap().strides_buffer().unwrap()));
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -377,7 +420,8 @@ pub(crate) struct State {
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
-    heap_tables: [(u64, u64); 2],
+    /// Cached `(list_id, heaps, gpu)` for `heap_buffers` ([0]) and `view_shifts` ([1]).
+    heap_tables: [(u64, [usize; 2], u64); 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -1484,8 +1528,13 @@ fn table_constants(
 #[cfg(feature = "diagnostics")]
 fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
     crate::pipeline::host_pipeline(pipeline as This)
-        .and_then(|p| p.stages.iter().find(|s| std::ptr::eq(s.translated(), t)))
-        .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
+        .and_then(|p| {
+            p.stages
+                .iter()
+                .find(|s| std::ptr::eq(s.translated(), t))
+                .map(|s| s.shader.hash.to_string())
+        })
+        .unwrap_or_else(|| "?".to_owned())
 }
 
 /// Draws recorded on the host GPU since the last frame line.
@@ -2067,7 +2116,7 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
-        *heap_tables = [(0, 0); 2];
+        *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -2215,7 +2264,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
-        let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
+        let out = matches!(self.quad_class(&p), Quad::Pixels(0, _))
             && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
         #[cfg(feature = "diagnostics")]
         if out {
@@ -2230,12 +2279,12 @@ impl State {
     /// sample mask leaves out pixels of the quad, with their bits for its
     /// pixel stage; `p` itself otherwise, and while the variant is being made
     /// or when it cannot be (drawn whole, as without the mask).
-    fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+    fn quad_pipeline(&mut self, p: std::sync::Arc<HostPipeline>) -> std::sync::Arc<HostPipeline> {
         #[cfg(feature = "diagnostics")]
         if self.quad_mask.is_some() {
             self.quad_used();
         }
-        let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
+        let Quad::Pixels(pixels, _partial) = self.quad_class(&p) else {
             return p;
         };
         #[cfg(feature = "diagnostics")]
@@ -2271,6 +2320,7 @@ impl State {
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
+        self.heap_tables = Default::default();
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
@@ -2716,7 +2766,15 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
-        if !self.bind(list, p, false) {
+        // Only ped skin/decoration compositor shaders need the pre-texture_send
+        // flight settle; one-time env/hair LUT shaders only need pipeline retention.
+        if p.stages.iter().any(|s| {
+            let h = s.shader.hash.as_str();
+            BAKE_PIXEL_SHADERS[..7].contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
+        }) {
+            list.mark_bake();
+        }
+        if !self.bind(list, &p, false) {
             return false;
         }
         if !self.input_buffers(list, p.slots, indexed) {
@@ -3338,11 +3396,26 @@ impl State {
         }
     }
 
+    /// `LARP_FAST_HEAP_TABLES=0` disables the early `(list.id(), heaps)` cache
+    /// check in `heap_buffers` and `view_shifts` (default: on).
+    #[inline]
+    fn fast_heap_tables() -> bool {
+        crate::perf_flags::fast_heap_tables()
+    }
+
     /// For a shader that reads buffers through descriptors from tables or
     /// the view heap: the GPU address of the bound view heap's table of raw
     /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+        let id = list.id();
+        if Self::fast_heap_tables()
+            && self.heap_tables[1].0 == id
+            && self.heap_tables[1].1 == self.heaps
+            && self.heap_tables[1].2 != 0
+        {
+            return Some(self.heap_tables[1].2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -3351,7 +3424,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.shifts_gpu()?;
-        let asked = (list.id(), gpu);
+        let asked = (id, self.heaps, gpu);
         if self.heap_tables[1] == asked {
             return Some(gpu);
         }
@@ -3378,6 +3451,14 @@ impl State {
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
+        let id = list.id();
+        if Self::fast_heap_tables()
+            && self.heap_tables[0].0 == id
+            && self.heap_tables[0].1 == self.heaps
+            && self.heap_tables[0].2 != 0
+        {
+            return Some(self.heap_tables[0].2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -3386,19 +3467,20 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
-        let asked = (list.id(), gpu);
+        let asked = (id, self.heaps, gpu);
         if self.heap_tables[0] == asked {
             return Some(gpu);
         }
         self.heap_tables[0] = asked;
+        // The sweep is once per list, but every bound table must live until
+        // execution, including a second heap bound after the first sweep.
+        if let Some(buffer) = host.strides_buffer() {
+            list.keep(buffer);
+        }
         // One key per list, as textures have: no title resource is there.
         const ONCE: usize = usize::MAX - 0x5e;
         if !list.first_use(ONCE) {
             return Some(gpu);
-        }
-        // The list may outlive the title's heap object, which owns the table.
-        if let Some(buffer) = host.strides_buffer() {
-            list.keep(buffer);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
@@ -3833,12 +3915,12 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        if !self.bind(list, &p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let [x, y, z] = if threads { groups_of(&p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -3850,7 +3932,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        match group_base(p) {
+        match group_base(&p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
@@ -3888,7 +3970,7 @@ impl State {
         let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         let (targets, depth): (&[usize], _) =
             if compute { (&[], None) } else { (&self.targets, Some((self.depth, self.depth_state != DEPTH_READ))) };
-        crate::passrec::before(list, p, what, || self.record_views(p, compute), targets, depth)
+        crate::passrec::before(list, &p, what, || self.record_views(&p, compute), targets, depth)
     }
 
     /// The views the tables of `p`'s stages name, as the title's records
@@ -4660,6 +4742,15 @@ impl State {
         if self.masked_out() {
             return;
         }
+        // More than 65,535 groups in a dimension is undefined on the host
+        // (D3D12's limit); cut to that, said once.
+        let x = if x > 65_535 {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(groups = x, "a mesh dispatch over 65,535 groups is cut to 65,535"));
+            65_535
+        } else {
+            x
+        };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
@@ -6314,7 +6405,7 @@ impl State {
         // in parts if its program's record can pass that
         // (`crate::indirect::bounded` says no), else as the title made it.
         let based = if kind == DISPATCH && max == 1 && count.is_none() {
-            group_base(p)
+            group_base(&p)
         } else {
             None
         };
@@ -6352,7 +6443,7 @@ impl State {
                 return false;
             };
             #[cfg(feature = "diagnostics")]
-            note_based(exempt, parts.is_some().then_some(p));
+            note_based(exempt, parts.is_some().then_some(&*p));
             // Diagnostics: whether a record executed as made by its count's
             // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]
@@ -6374,7 +6465,7 @@ impl State {
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => self.bind(list, &p, true),
             _ => false,
         };
         if !ran {

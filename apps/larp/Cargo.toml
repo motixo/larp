@@ -23,6 +23,8 @@ larp-tracy.workspace = true
 tracing.workspace = true
 
 [features]
+# Release preset for an 8 GiB card. Runtime options can override it.
+vram-8gb = []
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

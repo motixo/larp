@@ -83,7 +83,7 @@ pub fn run(
         Console::SeriesS => larp_hle::console::Console::SeriesS,
     });
     println!("console        {}", larp_hle::console::current().name());
-    larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
+    larp_hle::cardmem::ask(card_budget.filter(|&mb| mb != 0).map(|mb| mb << 20));
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
@@ -98,6 +98,9 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // The title's Bink exports go through the movie skipper when
+    // LARP_SKIP_BINK / LARP_SKIP_INTRO ask for it (bound as before otherwise).
+    let with_dlls = larp_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -135,6 +138,7 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
@@ -149,7 +153,9 @@ pub fn run(
     dlss(&hash, &image)?;
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
+    crate::hooks::mip_budget_cap_fix(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::series_x_backbuffer_assert(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
@@ -226,7 +232,11 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// the two missing is said, and with neither the title is left as it is.
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
+    let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
     if !dlss::wanted() {
+        if let Some(mode) = mode {
+            let _ = crate::hooks::upscaler_mode(image.base(), &mode);
+        }
         return Ok(());
     }
     let not_used = |why: &str| {
@@ -234,7 +244,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         dlss::not_used(why);
     };
     const DLL: &str = "amd_fidelityfx_loader_xbox";
-    let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode) else {
+    let Some(mode) = mode else {
         not_used("no hooks for this build (the upscaler's pick)");
         return Ok(());
     };
@@ -246,6 +256,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     ];
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
         not_used(&format!("no import {missing}"));
+        let _ = crate::hooks::upscaler_mode(image.base(), &mode);
         return Ok(());
     }
     // Each upscaler readied by itself: one missing leaves the other.
@@ -264,6 +275,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     if !ready {
         not_used("neither DLSS nor FSR is there");
+        let _ = crate::hooks::upscaler_mode(image.base(), &mode);
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not
@@ -344,6 +356,8 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                // As at startup: Bink imports of DLLs loaded later too.
+                let resolver = larp_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",

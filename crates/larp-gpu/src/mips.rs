@@ -794,6 +794,16 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
+    // Pre-create host texture for copy-only changes (e.g. mip downgrades with
+    // no disk read / detile) off the GPU submit thread and outside the MIPS lock.
+    let precreate = with_mips(|m| {
+        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
+        let c = r.changes.iter().rev().find(|c| !c.issued)?;
+        if c.open == 0 && !c.found { c.hosted.clone() } else { None }
+    });
+    if let Some(hosted) = precreate {
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
+    }
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("issued({handle:#x})"));
@@ -1377,6 +1387,10 @@ fn detile(
         }
     }
     if !copies.is_empty() {
+        // Pre-create the D3D12 placed texture here on the background dstorage/placing
+        // thread (lock-free, free-threaded D3D12MA + CreatePlacedResource) so
+        // `Host::mips_send` never stalls the main submit thread on CreateHeap/CreatePlacedResource.
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
         d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
@@ -1663,6 +1677,15 @@ impl Store {
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
+        let limit = kept_limit();
+        if self.kept_bytes > limit {
+            let frame = crate::frame::current();
+            while self.kept_bytes > limit {
+                if self.drop_oldest(frame).is_none() {
+                    break;
+                }
+            }
+        }
         self.trim();
     }
 
@@ -1694,7 +1717,15 @@ impl Store {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
+        let stranded = heaps.saturating_sub(taken);
+        // Whenever D3D12MA heaps hold >160 MB of fragmented free space while
+        // VRAM is over target or under DXGI auto-tuner pressure, drop kept
+        // textures promptly so pinned blocks empty and return to DXGI.
+        if (f.used > f.target() || crate::cardmem::mip_pressure()) && stranded > (160 << 20) {
+            while self.drop_oldest(frame).is_some() {}
+            return;
+        }
+        let mut free = stranded + going;
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
@@ -1714,6 +1745,19 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// Maximum bytes of released mip textures kept cached in VRAM
+/// (`LARP_KEPT_MIPS_MB`, default 64 MB).
+fn kept_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("LARP_KEPT_MIPS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb << 20)
+            .unwrap_or(64 << 20)
+    })
 }
 
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
@@ -2151,13 +2195,18 @@ thread_local! {
 /// (`Host::mips_send`, after its list is on the graphics queue): a loaded
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
+pub(crate) fn sent_batch(shows: &[(u64, Arc<Hosted>)]) {
+    if shows.is_empty() {
+        return;
+    }
     with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
+        for &(handle, _) in shows {
+            if let Ok(r) = record(m, handle)
+                && let Some(l) = r.loaded.as_mut()
+            {
+                l.unsent = None;
+                l.sent = true;
+            }
         }
     });
 }

@@ -186,6 +186,32 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+/// Percentage (0..=100) of CPU-only (virtual) arena chunks billed against
+/// `g_mem_stream_pool_used`. On PC with discrete VRAM + ample system RAM,
+/// CPU-only chunks (animations, audio, collisions, metadata) consume zero
+/// VRAM; billing them at a lower percentage keeps CPU LRU eviction active
+/// while preventing CPU RAM data from starving GPU geometry and textures
+/// under a constrained VRAM stream budget.
+fn cpu_budget_pct() -> u64 {
+    static PCT: OnceLock<u64> = OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var("LARP_CPU_BUDGET_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|p| p.min(100))
+            .unwrap_or(100)
+    })
+}
+
+fn cpu_billed(cpu_bytes: u64) -> u64 {
+    let pct = cpu_budget_pct();
+    if pct >= 100 {
+        cpu_bytes
+    } else {
+        ((u128::from(cpu_bytes) * u128::from(pct) / 100) as u64) & !0xFFFF
+    }
+}
+
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     if asked == 0 {
@@ -203,24 +229,32 @@ fn lower_budget() {
         return;
     }
     let mut categories = [[0u64; 2]; CATEGORIES];
+    let cat0_override = std::env::var("LARP_TEX_BUDGET_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+        .map(|mb| (mb << 20) & !0xFFFF);
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
-        // SAFETY: the title's ten budgets, eight bytes each, in its mapped
-        // image; its init thread is in the pager's init and nothing reads
-        // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
-        }
+        // SAFETY: the title's ten budgets, eight bytes each, in its mapped image.
+        c[0] = unsafe { at.read_volatile() };
+        let scaled = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+        c[1] = if i == 0 {
+            cat0_override.map_or(scaled, |want| want.min(c[0]))
+        } else {
+            scaled
+        };
+        // SAFETY: its init thread is in the pager's init before any hand-out.
+        unsafe { at.write_volatile(c[1]) };
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget, cpu_weight={}%), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
+        cpu_budget_pct(),
         mb(0),
         mb(1)
     );
@@ -434,6 +468,30 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
+    /// Exact CPU-only (`Kind::Cpu`) and GPU (`Kind::Gpu`) live arena bytes
+    /// (always multiples of `PAGE`), used for weighted CPU pool billing and
+    /// telemetry.
+    cpu_bytes: u64,
+    gpu_bytes: u64,
+}
+
+/// Settles resting blocks in place, keeping the vector's allocation for later waits.
+fn settle_resting(
+    resting: &mut Vec<(u32, usize, u32)>,
+    mut written: impl FnMut(u32, usize) -> bool,
+    mut release: impl FnMut(u32, usize, u32),
+) {
+    let mut i = 0;
+    while i < resting.len() {
+        let (page, order, committed) = resting[i];
+        if written(page, order) {
+            i += 1;
+        } else {
+            // Resting ranges are independent; their order does not affect release.
+            resting.swap_remove(i);
+            release(page, order, committed);
+        }
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -453,6 +511,26 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             counted: 0,
+            cpu_bytes: 0,
+            gpu_bytes: 0,
+        }
+    }
+
+    fn add_cpu(&mut self, t: &Locked, bytes: u64) {
+        let old = cpu_billed(self.cpu_bytes);
+        self.cpu_bytes = self.cpu_bytes.wrapping_add(bytes);
+        let delta = cpu_billed(self.cpu_bytes).wrapping_sub(old);
+        if delta != 0 {
+            t.set_used(t.used().wrapping_add(delta));
+        }
+    }
+
+    fn sub_cpu(&mut self, t: &Locked, bytes: u64) {
+        let old = cpu_billed(self.cpu_bytes);
+        self.cpu_bytes = self.cpu_bytes.saturating_sub(bytes);
+        let delta = old.saturating_sub(cpu_billed(self.cpu_bytes));
+        if delta != 0 {
+            t.set_used(t.used().wrapping_sub(delta));
         }
     }
 
@@ -471,9 +549,13 @@ impl State {
     /// `page`. Each ask walks the storage requests under the scheduler's
     /// lock, with this allocator's held: counted, with its time.
     fn written(&self, page: u32, order: usize) -> bool {
+        Self::written_at(self.base, page, order)
+    }
+
+    fn written_at(base: usize, page: u32, order: usize) -> bool {
         let Some(f) = IN_FLIGHT.get() else { return false };
         let started = std::time::Instant::now();
-        let written = f(self.address(page), PAGE << order);
+        let written = f(base + page as usize * PAGE, PAGE << order);
         add(IN_FLIGHT_ASKS, 1);
         add(IN_FLIGHT_NS, started.elapsed().as_nanos() as u64);
         written
@@ -494,18 +576,16 @@ impl State {
 
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
-        if self.resting.is_empty() {
-            return;
-        }
-        let resting = std::mem::take(&mut self.resting);
-        for (page, order, committed) in resting {
-            if self.written(page, order) {
-                self.resting.push((page, order, committed));
-            } else {
-                self.decommit(page, committed);
-                self.buddy.give(page, order);
-            }
-        }
+        let base = self.base;
+        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        settle_resting(
+            resting,
+            |page, order| Self::written_at(base, page, order),
+            |page, order, committed| {
+                Self::decommit_at(base, page, committed);
+                buddy.give(page, order);
+            },
+        );
     }
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
@@ -537,10 +617,14 @@ impl State {
     /// committed and counted, a later hand-out's commit finds them so, and
     /// the count of committed bytes runs high by them from then on.
     fn decommit(&self, page: u32, pages: u32) {
+        Self::decommit_at(self.base, page, pages);
+    }
+
+    fn decommit_at(base: usize, page: u32, pages: u32) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
-        let (at, len) = (self.address(page), pages as usize * PAGE);
+        let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
         // SAFETY: pages of the arena's reservation that nothing is handed
         // out in and no storage read writes (`give`, `settle`).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
@@ -641,7 +725,12 @@ impl State {
                 return Some(self.address(page) + slot as usize * SLOT);
             }
         }
-        if t.used() == t.budget() {
+        let delta = if gpu {
+            PAGE as u64
+        } else {
+            cpu_billed(self.cpu_bytes.wrapping_add(PAGE as u64)).saturating_sub(cpu_billed(self.cpu_bytes))
+        };
+        if delta != 0 && t.used().wrapping_add(delta) > t.budget() {
             add(REFUSED_BUDGET, 1);
             return None;
         }
@@ -655,7 +744,12 @@ impl State {
             add(REFUSED_ROOM, 1);
             return None;
         }
-        t.set_used(t.used() + PAGE as u64);
+        if gpu {
+            t.set_used(t.used().wrapping_add(PAGE as u64));
+            self.gpu_bytes = self.gpu_bytes.wrapping_add(PAGE as u64);
+        } else {
+            self.add_cpu(t, PAGE as u64);
+        }
         self.counted += PAGE as u64;
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
         add(SMALL_PAGES, 1);
@@ -717,7 +811,12 @@ impl State {
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
         self.give(page, 0, 1);
-        t.set_used(t.used().wrapping_sub(PAGE as u64));
+        if s.gpu {
+            t.set_used(t.used().wrapping_sub(PAGE as u64));
+            self.gpu_bytes = self.gpu_bytes.saturating_sub(PAGE as u64);
+        } else {
+            self.sub_cpu(t, PAGE as u64);
+        }
         self.counted = self.counted.saturating_sub(PAGE as u64);
         add(SMALL_EMPTIED, 1);
         // The title's pager unmaps it for both processors.
@@ -753,27 +852,42 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
     // The title's estimate before any hand-out: blocks by their 64 KiB, the
     // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64
-    // KiB pages they would fill together.
-    let (mut slots, mut blocks) = (0u32, 0u64);
+    // KiB pages they would fill together, separated by CPU vs GPU class so
+    // CPU-only RAM chunks respect `LARP_CPU_BUDGET_PCT`.
+    let (mut cpu_slots, mut cpu_blocks, mut gpu_slots, mut gpu_blocks) = (0u32, 0u64, 0u32, 0u64);
     for i in 0..count {
         let s = size(i);
+        let gpu = i >= virtuals;
         if s.wrapping_add(4095) < 0x10000 {
-            slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
+            let add = (s.wrapping_add(4095) & 0xF000) as u32;
+            if gpu {
+                gpu_slots = gpu_slots.wrapping_add(add);
+            } else {
+                cpu_slots = cpu_slots.wrapping_add(add);
+            }
         } else {
-            blocks = blocks.wrapping_add(round64k(s));
+            let add = round64k(s);
+            if gpu {
+                gpu_blocks = gpu_blocks.wrapping_add(add);
+            } else {
+                cpu_blocks = cpu_blocks.wrapping_add(add);
+            }
         }
-    }
-    let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
-        t.starve();
-        add(REFUSED_BUDGET, 1);
-        return false;
     }
     let mut g = state();
     let Some(st) = g.as_mut() else {
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
         return false;
     };
+    let gpu_est = gpu_blocks.wrapping_add(u64::from(gpu_slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
+    let cpu_est = cpu_blocks.wrapping_add(u64::from(cpu_slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
+    let cpu_est_billed = cpu_billed(st.cpu_bytes.wrapping_add(cpu_est)).saturating_sub(cpu_billed(st.cpu_bytes));
+    let total = gpu_est.wrapping_add(cpu_est_billed);
+    if t.used().wrapping_add(total) > t.budget() {
+        t.starve();
+        add(REFUSED_BUDGET, 1);
+        return false;
+    }
     let mut done = 0;
     for i in 0..count {
         let s = size(i);
@@ -809,7 +923,13 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         let s = size(i);
         let gpu = i >= virtuals;
         if s >= BIG {
-            t.set_used(t.used().wrapping_add(round64k(s)));
+            let bytes = round64k(s);
+            if gpu {
+                t.set_used(t.used().wrapping_add(bytes));
+                st.gpu_bytes = st.gpu_bytes.wrapping_add(bytes);
+            } else {
+                st.add_cpu(&t, bytes);
+            }
             add(if gpu { BLOCKS_GPU } else { BLOCKS_CPU }, 1);
         } else {
             add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
@@ -875,7 +995,12 @@ pub unsafe fn free_map(map: *mut u8) {
         if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk").is_none() {
             continue;
         }
-        t.set_used(t.used().wrapping_sub(bytes));
+        if gpu {
+            t.set_used(t.used().wrapping_sub(bytes));
+            st.gpu_bytes = st.gpu_bytes.saturating_sub(bytes);
+        } else {
+            st.sub_cpu(&t, bytes);
+        }
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
@@ -941,6 +1066,39 @@ fn breach(what: std::fmt::Arguments) {
     } else if n == SAID {
         tracing::error!("streamed memory: further broken invariants are counted in the report only");
     }
+
+    #[test]
+    fn settling_resting_entries_reuses_capacity_while_reads_remain_in_flight() {
+        let mut resting = Vec::with_capacity(8);
+        resting.extend([(1u32, 0usize, 1u32), (2, 0, 1), (3, 0, 1), (4, 0, 1)]);
+        let capacity = resting.capacity();
+        let mut released = [0u32; 2];
+        let mut released_count = 0;
+
+        settle_resting(
+            &mut resting,
+            |page, _| page % 2 == 0,
+            |page, _, _| {
+                released[released_count] = page;
+                released_count += 1;
+            },
+        );
+
+        released.sort_unstable();
+        assert_eq!(released, [1, 3]);
+        assert_eq!(resting.len(), 2);
+        assert!(resting.iter().all(|(page, _, _)| page % 2 == 0));
+        assert_eq!(resting.capacity(), capacity);
+
+        for _ in 0..32 {
+            settle_resting(
+                &mut resting,
+                |_, _| true,
+                |_, _, _| panic!("in-flight entries must remain"),
+            );
+            assert_eq!(resting.capacity(), capacity);
+        }
+    }
 }
 
 // Per-frame counts.
@@ -986,7 +1144,8 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
-    let (counted, resting) = state().as_ref().map_or((0, 0), |s| (s.counted, s.resting.len()));
+    let (counted, cpu_bytes, gpu_bytes, resting) =
+        state().as_ref().map_or((0, 0, 0, 0), |s| (s.counted, s.cpu_bytes, s.gpu_bytes, s.resting.len()));
     let t = title();
     // SAFETY: the title's counters, eight bytes each in its image; read
     // without its lock, for the log.
@@ -995,6 +1154,24 @@ pub(crate) fn line(frames: f64) {
     let mb = |b: u64| b as f64 / (1 << 20) as f64;
     let (textures, texture_bytes, texture_pages) =
         crate::texevents::placed_in(ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64);
+    static LOG_INFO: OnceLock<bool> = OnceLock::new();
+    if *LOG_INFO.get_or_init(|| std::env::var_os("LARP_LOG_MEM").is_some()) {
+        tracing::info!(
+            "streamed memory per frame: refused {:.2}/f budget, {:.2}/f undone, {:.2}/f room; resting {}; used {:.1}/{:.1} MB (cpu {:.1} + gpu {:.1}, title {:.1} MB), arena committed {:.1} MB; textures {} ({:.1} MB)",
+            c[REFUSED_BUDGET],
+            c[REFUSED_MAPS],
+            c[REFUSED_ROOM],
+            resting,
+            mb(counted),
+            mb(budget),
+            mb(cpu_bytes),
+            mb(gpu_bytes),
+            mb(used),
+            mb(COMMITTED.load(Relaxed)),
+            textures,
+            mb(texture_bytes),
+        );
+    }
     tracing::debug!(
         "streamed memory per frame (the layer's allocator): handed out {:.1} CPU blocks, {:.1} GPU blocks, {:.1} CPU \
          slot runs, {:.1} GPU slot runs ({:.1} new small pages); given back {:.1} CPU blocks, {:.1} GPU blocks, \

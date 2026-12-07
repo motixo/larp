@@ -2561,38 +2561,54 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 /// ([`handle_shows`]), it is the entry from now on, and those that waited
 /// before it, exchanged earlier and never shown, are passed over. One
 /// that waits behind it stays, for the drain that sends it.
-pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
+pub(crate) fn handles_sent(shows: &[(u64, Arc<Hosted>)]) {
+    if shows.is_empty() {
+        return;
+    }
     let made = with_registry(|r| {
-        let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
-        let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
-        let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
-        if waiting.is_empty() {
-            r.waiting.remove(&handle);
+        let mut made = Vec::new();
+        for (handle, hosted) in shows {
+            let Some(waiting) = r.waiting.get_mut(handle) else { continue };
+            let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { continue };
+            let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
+            if waiting.is_empty() {
+                r.waiting.remove(handle);
+            }
+            let Some(entry) = ahead.pop() else { continue };
+            add(HANDLE_PASSED, ahead.len() as u64);
+            for e in ahead {
+                e.hosted.leave();
+            }
+            let Some(shown) = r.entries.get_mut(handle) else {
+                entry.hosted.leave();
+                continue;
+            };
+            std::mem::replace(shown, entry).hosted.leave();
+            add(HANDLE_SENT, 1);
+            made.push(*handle);
         }
-        let Some(entry) = ahead.pop() else { return false };
-        add(HANDLE_PASSED, ahead.len() as u64);
-        for e in ahead {
-            e.hosted.leave();
-        }
-        // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        std::mem::replace(shown, entry).hosted.leave();
-        add(HANDLE_SENT, 1);
-        true
+        made
     });
-    if made {
+    for handle in made {
         told(handle);
     }
 }
 
-/// The title slots whose host slot shows a texture of the entry at
-/// `address` (a mip handle's, `crate::mips`).
-pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
-    with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+/// The title slots whose host slot shows a texture of any handle in `shows`
+/// (`crate::mips`), gathered under a single registry lock.
+pub(crate) fn slots_showing_batch(shows: &[(u64, Arc<Hosted>)]) -> Vec<u64> {
+    if shows.is_empty() {
+        return Vec::new();
+    }
+    with_registry(|r| {
+        let mut out = Vec::new();
+        for &(handle, _) in shows {
+            if let Some(v) = r.by_address.get(&handle) {
+                out.extend(v.iter().map(|(h, _)| *h));
+            }
+        }
+        out
+    })
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
@@ -2810,14 +2826,14 @@ const KEPT_OPEN: u64 = 2;
 struct Objects {
     filled: BTreeMap<u64, Filled>,
     /// By resource.
-    fed: std::collections::HashMap<usize, Fed>,
+    fed: crate::host::FastMap<usize, Fed>,
     /// By resource: Maps not yet closed by an Unmap.
-    open: std::collections::HashMap<usize, Open>,
+    open: crate::host::FastMap<usize, Open>,
     /// Each video player's set at its last write-back.
-    last_set: std::collections::HashMap<usize, u32>,
+    last_set: crate::host::FastMap<usize, u32>,
     /// With diagnostics: what is known of each title texture, by resource.
     #[cfg(feature = "diagnostics")]
-    seen: std::collections::HashMap<usize, Seen>,
+    seen: crate::host::FastMap<usize, Seen>,
 }
 
 static OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);

@@ -326,6 +326,56 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    if crate::perf_flags::opt_list_reuse() {
+        let mut states = Vec::with_capacity(lists.len());
+        let mut to_idle = Vec::with_capacity(lists.len());
+        let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+        let mut projected = idle_len;
+        for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+            if let Some(mut state) = _state {
+                state.clear();
+                states.push(state);
+            }
+            drop(_uploads);
+            if !ran.contains(&i) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+                continue;
+            }
+            if projected >= IDLE_MOST.0 {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                continue;
+            }
+            host.release();
+            let bytes = host.scratch_kept();
+            to_idle.push((host, bytes));
+            projected += 1;
+        }
+        if !states.is_empty() {
+            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            for state in states {
+                if spare.len() < IDLE_MOST.0 {
+                    spare.push(state);
+                } else {
+                    break;
+                }
+            }
+        }
+        if !to_idle.is_empty() {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            for (host, bytes) in to_idle {
+                if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                    idle.0.push(Idle(host, bytes));
+                    idle.1 += bytes;
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                }
+            }
+        }
+        return;
+    }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
@@ -972,10 +1022,54 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .filter_map(|b| host_barrier(list, b))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        // a barrier on one waits for earlier shader writes before later work.
+        // Skip global UAV barriers for split-barrier BEGIN_ONLY halves and
+        // pure read-to-read buffer transitions (neither state is a write or
+        // COMMON=0), and deduplicate global NULL UAV barriers.
+        let opt = crate::perf_flags::opt_buffer_barriers();
+        const BEGIN_ONLY: u32 = 1;
+        // D3D12 write states: RENDER_TARGET (0x4), UNORDERED_ACCESS (0x8),
+        // DEPTH_WRITE (0x10), STREAM_OUT (0x100), COPY_DEST (0x400).
+        const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400;
+        let needs_buffer_uav = barriers.iter().any(|b| {
+            if b.kind == 1 || b.first.is_null() || crate::resource::buffer_bytes(b.first).is_none() {
+                return false;
+            }
+            if !opt {
+                return true;
+            }
+            if b.kind == 0 {
+                if b.flags & BEGIN_ONLY != 0 {
+                    return false;
+                }
+                let before = (b.second >> 32) as u32;
+                let after = b.last as u32;
+                if before != 0
+                    && after != 0
+                    && (before & WRITE_STATES) == 0
+                    && (after & WRITE_STATES) == 0
+                {
+                    return false;
+                }
+            }
+            true
+        });
+        if opt && host.len() > 1 {
+            // Deduplicate redundant global NULL UAV barriers within one call.
+            let mut seen_null_uav = false;
+            host.retain(|h| {
+                if h.kind == 2 && h.first.is_null() {
+                    if seen_null_uav {
+                        return false;
+                    }
+                    seen_null_uav = true;
+                }
+                true
+            });
+        }
+        if needs_buffer_uav
+            && (!opt || !host.iter().any(|h| h.kind == 2 && h.first.is_null()))
+        {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);

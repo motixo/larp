@@ -61,9 +61,10 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+/// Base heap block size (8 MB large / 16 MB targets / 4 MB medium / 2 MB small):
+/// halves worst-case stranded `heaps' free space` on 8 GiB VRAM cards while
+/// exact-fit committed allocations handle rare >8 MB textures cleanly.
+pub(crate) const BLOCK: u64 = 8 << 20;
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);

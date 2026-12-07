@@ -28,8 +28,12 @@ static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f
 
 struct Heaps {
     D3D12MA::Allocator* allocator;
-    // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
-    D3D12MA::Pool* pools[3];
+    // [0] large non-RT textures (>1 MB, 8 MB blocks),
+    // [1] targets (16 MB blocks),
+    // [2] <=128 KiB 4K-aligned small textures (2 MB blocks),
+    // [3] 256 KiB..=1 MB medium non-RT textures (4 MB blocks),
+    // [4] <=256 KiB non-4K small-medium textures (2 MB blocks).
+    D3D12MA::Pool* pools[5];
     UINT64 block;
 };
 
@@ -48,11 +52,22 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     Heaps made = {};
     made.block = block;
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
-    for (int i = 0; SUCCEEDED(hr) && i < 3; ++i) {
+    for (int i = 0; SUCCEEDED(hr) && i < 5; ++i) {
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
-        pool.BlockSize = block;
+        pool.MinBlockCount = 0;
+        // Tightly segregated block sizes (for 8 MB base block: 8 MB large, 16 MB targets,
+        // 2 MB 4K-small, 4 MB medium, 2 MB <=256 KiB) minimize stranded free VRAM when
+        // persistent textures pin blocks across open-world transitions.
+        if (i == 1)
+            pool.BlockSize = block >= (16ULL << 20) ? block : (block * 2);
+        else if ((i == 2 || i == 4) && block >= (8ULL << 20))
+            pool.BlockSize = block / 4;
+        else if (i == 3 && block >= (8ULL << 20))
+            pool.BlockSize = block / 2;
+        else
+            pool.BlockSize = block;
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {
@@ -103,7 +118,8 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr;
-    if (info->SizeInBytes > heaps->block) {
+    const UINT64 pool_max = target ? (heaps->block >= (16ULL << 20) ? heaps->block : heaps->block * 2) : heaps->block;
+    if (info->SizeInBytes > pool_max) {
         D3D12MA::ALLOCATION_DESC own = {};
         own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
         own.ExtraHeapFlags = holds(target);
@@ -112,11 +128,13 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         *how = 2;
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
-        in.CustomPool = heaps->pools[on_small ? 2 : target];
-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        const int pool_idx = target ? 1 : (on_small ? 2 : (info->SizeInBytes <= (256ULL << 10) ? 4 : (info->SizeInBytes <= (1ULL << 20) ? 3 : 0)));
+        in.CustomPool = heaps->pools[pool_idx];
+        in.Flags = (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE) |
+                   D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+            in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = 1;
         }

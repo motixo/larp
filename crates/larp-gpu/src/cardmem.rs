@@ -41,7 +41,7 @@
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -125,15 +125,15 @@ impl Figures {
     /// textures of the next frames take with no heap made. A sixteenth of
     /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        (self.budget / 32).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
 }
 
 /// The least margin between the budget and the target.
-const MARGIN_LEAST: u64 = 256 << 20;
+const MARGIN_LEAST: u64 = 384 << 20;
 /// The bounds of [`Figures::reserve`].
-const RESERVE_LEAST: u64 = 256 << 20;
-const RESERVE_MOST: u64 = 1 << 30;
+const RESERVE_LEAST: u64 = 128 << 20;
+const RESERVE_MOST: u64 = 256 << 20;
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
@@ -168,10 +168,111 @@ fn look() -> (Option<Figures>, u64) {
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
-        add(LOOKS_OVER, 1);
+    if let Some(f) = l.figures {
+        if f.used > f.target() {
+            add(LOOKS_OVER, 1);
+        }
+        update_auto_tuner(f);
     }
     (l.figures, l.heaps)
+}
+
+/// Dynamic DXGI VRAM auto-tuner state (Cyberpunk-style feedback controller):
+/// - Level 0: healthy VRAM headroom (full mip quality)
+/// - Level 1: within 320 MB of effective DXGI budget for >=1.0 s -> softly caps
+///   world texture mips (`mip_pressure() == true`, peds stay at full mip 0)
+/// - Level 2: within 160 MB of effective DXGI budget for >=0.75 s -> drops 1 mip
+///   band via `texture_drop()` to prevent spilling into slow PC shared RAM
+/// - Level 3: at/over effective DXGI budget for >=1.0 s -> drops 2 mip bands
+/// Hysteresis requires 4–5 s continuously above recovery headroom to step down.
+struct AutoTuner {
+    level: u8,
+    pending_dir: i8,
+    pending_since: Option<Instant>,
+}
+
+static AUTO_TUNER: Mutex<AutoTuner> = Mutex::new(AutoTuner {
+    level: 0,
+    pending_dir: 0,
+    pending_since: None,
+});
+static AUTO_LEVEL: AtomicU8 = AtomicU8::new(0);
+static AUTO_DROP: AtomicU64 = AtomicU64::new(0);
+
+fn update_auto_tuner(f: Figures) {
+    if !crate::perf_flags::opt_vram_autotune() || f.budget == 0 {
+        if AUTO_LEVEL.swap(0, Relaxed) != 0 {
+            AUTO_DROP.store(0, Relaxed);
+        }
+        return;
+    }
+    let headroom = f.budget.saturating_sub(f.used);
+    let mut t = AUTO_TUNER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    let (want_up, up_wait) = match t.level {
+        0 => (headroom < (320 << 20), Duration::from_millis(1000)),
+        1 => (headroom < (160 << 20), Duration::from_millis(750)),
+        2 => (headroom == 0, Duration::from_millis(1000)),
+        _ => (false, Duration::ZERO),
+    };
+    let (want_down, down_wait) = match t.level {
+        3 => (headroom >= (256 << 20), Duration::from_secs(4)),
+        2 => (headroom >= (400 << 20), Duration::from_secs(5)),
+        1 => (headroom >= (512 << 20), Duration::from_secs(5)),
+        _ => (false, Duration::ZERO),
+    };
+    if want_up {
+        if t.pending_dir != 1 {
+            t.pending_dir = 1;
+            t.pending_since = Some(now);
+        } else if t.pending_since.is_some_and(|s| now.duration_since(s) >= up_wait) {
+            t.level = (t.level + 1).min(3);
+            t.pending_dir = 0;
+            t.pending_since = None;
+            let drop = u64::from(t.level.saturating_sub(1)).min(u64::from(MOST_TEXTURE_DROP));
+            AUTO_LEVEL.store(t.level, Relaxed);
+            AUTO_DROP.store(drop, Relaxed);
+            tracing::info!(
+                level = t.level,
+                auto_drop = drop,
+                used_mb = f.used >> 20,
+                budget_mb = f.budget >> 20,
+                system_mb = f.system >> 20,
+                headroom_mb = headroom >> 20,
+                "vram auto-tuner: stepped UP pressure level to prevent shared-memory spill"
+            );
+        }
+    } else if want_down {
+        if t.pending_dir != -1 {
+            t.pending_dir = -1;
+            t.pending_since = Some(now);
+        } else if t.pending_since.is_some_and(|s| now.duration_since(s) >= down_wait) {
+            t.level = t.level.saturating_sub(1);
+            t.pending_dir = 0;
+            t.pending_since = None;
+            let drop = u64::from(t.level.saturating_sub(1)).min(u64::from(MOST_TEXTURE_DROP));
+            AUTO_LEVEL.store(t.level, Relaxed);
+            AUTO_DROP.store(drop, Relaxed);
+            tracing::info!(
+                level = t.level,
+                auto_drop = drop,
+                used_mb = f.used >> 20,
+                budget_mb = f.budget >> 20,
+                system_mb = f.system >> 20,
+                headroom_mb = headroom >> 20,
+                "vram auto-tuner: relaxed pressure level (headroom recovered)"
+            );
+        }
+    } else {
+        t.pending_dir = 0;
+        t.pending_since = None;
+    }
+}
+
+/// True when the dynamic DXGI VRAM auto-tuner is actively protecting against
+/// VRAM spillover (level >= 1). Used by `hooks.rs`, `shadow.rs`, and `mips.rs`.
+pub fn mip_pressure() -> bool {
+    AUTO_LEVEL.load(Relaxed) >= 1
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -205,9 +306,11 @@ pub fn ask_texture_drop(levels: u32) {
 const MOST_TEXTURE_DROP: u32 = 2;
 
 /// The levels below the title's choice; read at every band the title
-/// chooses.
+/// chooses (combines user's texture detail setting + dynamic DXGI auto-tuner).
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    let user = TEXTURE_DROP.load(Relaxed) as u32;
+    let auto = AUTO_DROP.load(Relaxed) as u32;
+    user.saturating_add(auto).min(MOST_TEXTURE_DROP)
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
